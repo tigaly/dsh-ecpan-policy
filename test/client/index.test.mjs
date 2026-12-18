@@ -46,6 +46,11 @@ function clientContext({ failMount = false } = {}) {
 test('Client 在已授权的嵌套 Context 读取 Remote，并传入普通命名空间引用', async () => {
   const ctx = clientContext();
   await apply(ctx);
+  // 正向钉住**两个**出口：详情页 + 云空间页子 slot。只"容忍"第二处注册的话，
+  // 哪天这个注册被删掉，测试仍然全绿 —— 而用户看到的正是"策略配置没出现在云空间页"。
+  const slots = ctx.registrations.map((entry) => entry?.options?.name);
+  assert.ok(slots.includes('plugins.bundle.config'), `detail-page outlet missing: ${slots.join(',')}`);
+  assert.ok(slots.includes('ecpan-cloud.policy'), `cloud-space outlet missing: ${slots.join(',')}`);
   const slot = ctx.registrations.find((entry) => entry?.options?.key);
   assert.equal(slot.options.key, BUNDLE);
   assert.equal(slot.options.key, '@tigaly/dsh-ecpan-policy');
