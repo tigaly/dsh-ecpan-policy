@@ -4,14 +4,41 @@ import { TYPERT_REMOTE } from './remote-contribution.mjs';
 
 export const inject = ['remote', 'slots', 'locale'];
 export const BUNDLE = '@tigaly/dsh-ecpan-policy';
+/**
+ * 云空间页（`@tigaly/dsh-ecpan-cloud`）给策略面板留的子 slot。
+ *
+ * 两边靠**同一个字符串**相遇：云空间页声明这个子 slot 并 `renderSlot` 它，本包把同一块
+ * 面板注册进去。谁也不 import 谁的 Client 模块；没装云空间时这条注入只是 pending，
+ * 对 Cordis 无害、不是错误。
+ */
+export const ECPAN_CLOUD_POLICY_SLOT = 'ecpan-cloud.policy';
 
 function registerPanel(scope, remote, mounted) {
-  return scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
-    name: 'plugins.bundle.config',
-    key: BUNDLE,
-    locale: NS,
-    inject: () => ({ remote, mounted }),
-  }, EcpanPolicyPanel));
+  const injectProps = () => ({ remote, mounted });
+  const stops = [
+    scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
+      name: 'plugins.bundle.config',
+      key: BUNDLE,
+      locale: NS,
+      inject: injectProps,
+    }, EcpanPolicyPanel)),
+    // 第二个出口：左侧「云空间」页。面板、Remote、策略模型都只有一份，这里只多一个渲染
+    // 位置——用户报的"策略配置没出现在云空间页里"就是少了这一条。
+    scope.slots.inject(ECPAN_CLOUD_POLICY_SLOT, () => scope.slots.register({
+      name: ECPAN_CLOUD_POLICY_SLOT,
+      locale: NS,
+      inject: injectProps,
+    }, EcpanPolicyPanel)),
+  ];
+  // 仍然对外只暴露**一个** disposer：调用方（和既有测试）把它当成"这一个面板的清理"，
+  // 多返回一个函数会静默漏掉第二个注入的清理。
+  return () => {
+    for (const stop of stops) {
+      try {
+        stop?.();
+      } catch { /* 一个出口的清理失败不该让另一个泄漏 */ }
+    }
+  };
 }
 
 /**

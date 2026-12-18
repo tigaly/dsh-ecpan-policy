@@ -23,7 +23,12 @@ function clientContext({ failMount = false } = {}) {
       },
     },
     slots: {
-      inject(name, factory) { assert.equal(name, 'plugins.bundle.config'); factory(); },
+      inject(name, factory) {
+        // 两个出口：插件详情页 + 云空间页（子 slot）。断言"只注册一处"是旧契约，
+        // 会把"策略配置没出现在云空间页"这个用户可见缺陷当成正确行为固化下来。
+        assert.ok(name === 'plugins.bundle.config' || name === 'ecpan-cloud.policy', `unexpected slot ${name}`);
+        factory();
+      },
       register(options, component) { registrations.push({ options, component }); return () => {}; },
     },
     async inject(names, callback) {
@@ -74,7 +79,11 @@ test('真实 Cordis Client Context：嵌套 Remote 已授权且面板可渲染',
       openWebSocket() { throw new Error('no WebSocket expected'); },
     });
     client.provide('slots', {
-      inject(name, factory) { assert.equal(name, 'plugins.bundle.config'); factory(); },
+      inject(name, factory) {
+        // 真 Cordis 客户端同样要接受两个出口：详情页 + 云空间页子 slot。
+        assert.ok(name === 'plugins.bundle.config' || name === 'ecpan-cloud.policy', `unexpected slot ${name}`);
+        factory();
+      },
       register(options, component) { registrations.push({ options, component }); return () => {}; },
     });
     client.provide('locale', { register: () => () => {} });
