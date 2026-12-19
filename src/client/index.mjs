@@ -16,14 +16,10 @@ export const ECPAN_CLOUD_POLICY_SLOT = 'ecpan-cloud.policy';
 function registerPanel(scope, remote, mounted) {
   const injectProps = () => ({ remote, mounted });
   const stops = [
-    scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
-      name: 'plugins.bundle.config',
-      key: BUNDLE,
-      locale: NS,
-      inject: injectProps,
-    }, EcpanPolicyPanel)),
-    // 第二个出口：左侧「云空间」页。面板、Remote、策略模型都只有一份，这里只多一个渲染
-    // 位置——用户报的"策略配置没出现在云空间页里"就是少了这一条。
+    // 唯一的出口：左侧「云空间」页。策略配置（云空间账号、人与群白名单）属于云空间这一个
+    // 面，插件详情页不再重复渲染一份——两处同时可编辑时，用户看到的是"同一个开关出现在
+    // 两个地方"，改哪一处都像没生效。面板、Remote、策略模型仍只有一份，这里只是它唯一的
+    // 渲染位置。
     scope.slots.inject(ECPAN_CLOUD_POLICY_SLOT, () => scope.slots.register({
       name: ECPAN_CLOUD_POLICY_SLOT,
       locale: NS,
@@ -31,12 +27,12 @@ function registerPanel(scope, remote, mounted) {
     }, EcpanPolicyPanel)),
   ];
   // 仍然对外只暴露**一个** disposer：调用方（和既有测试）把它当成"这一个面板的清理"，
-  // 多返回一个函数会静默漏掉第二个注入的清理。
+  // 多返回一个函数会静默漏掉清理。
   return () => {
     for (const stop of stops) {
       try {
         stop?.();
-      } catch { /* 一个出口的清理失败不该让另一个泄漏 */ }
+      } catch { /* 清理失败不该让面板继续挂在页面上 */ }
     }
   };
 }

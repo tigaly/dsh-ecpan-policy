@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis';
 import * as clientGateway from '@deepseek-ai/dsh-api-gateway/client';
 import { TypertRegistry } from '@deepseek-ai/dsh-typert-registry';
 
-import { apply, BUNDLE, inject as clientInject } from '../../src/client/index.mjs';
+import { apply, ECPAN_CLOUD_POLICY_SLOT, NS, inject as clientInject } from '../../src/client/index.mjs';
 
 function clientContext({ failMount = false } = {}) {
   const registrations = [];
@@ -24,9 +24,8 @@ function clientContext({ failMount = false } = {}) {
     },
     slots: {
       inject(name, factory) {
-        // 两个出口：插件详情页 + 云空间页（子 slot）。断言"只注册一处"是旧契约，
-        // 会把"策略配置没出现在云空间页"这个用户可见缺陷当成正确行为固化下来。
-        assert.ok(name === 'plugins.bundle.config' || name === 'ecpan-cloud.policy', `unexpected slot ${name}`);
+        // 只允许云空间子 slot：插件详情页那一处是对同一份配置的重复渲染，已移除。
+        assert.equal(name, 'ecpan-cloud.policy', `unexpected slot ${name}`);
         factory();
       },
       register(options, component) { registrations.push({ options, component }); return () => {}; },
@@ -46,14 +45,13 @@ function clientContext({ failMount = false } = {}) {
 test('Client 在已授权的嵌套 Context 读取 Remote，并传入普通命名空间引用', async () => {
   const ctx = clientContext();
   await apply(ctx);
-  // 正向钉住**两个**出口：详情页 + 云空间页子 slot。只"容忍"第二处注册的话，
-  // 哪天这个注册被删掉，测试仍然全绿 —— 而用户看到的正是"策略配置没出现在云空间页"。
+  // 唯一出口是左侧「云空间」页。插件详情页曾经也渲染同一块面板，用户看到的是
+  // "同一个配置出现在两个地方"——所以这里既钉住云空间出口存在，也钉住详情页出口不再出现。
   const slots = ctx.registrations.map((entry) => entry?.options?.name);
-  assert.ok(slots.includes('plugins.bundle.config'), `detail-page outlet missing: ${slots.join(',')}`);
-  assert.ok(slots.includes('ecpan-cloud.policy'), `cloud-space outlet missing: ${slots.join(',')}`);
-  const slot = ctx.registrations.find((entry) => entry?.options?.key);
-  assert.equal(slot.options.key, BUNDLE);
-  assert.equal(slot.options.key, '@tigaly/dsh-ecpan-policy');
+  assert.deepEqual(slots, [ECPAN_CLOUD_POLICY_SLOT], `only the cloud-space outlet may register, got ${slots.join(',')}`);
+  assert.ok(!slots.includes('plugins.bundle.config'), 'the plugin detail page must not render the policy panel again');
+  const slot = ctx.registrations[0];
+  assert.equal(slot.options.locale, NS);
   assert.deepEqual(ctx.injections, [['remote.ecpanPolicy', 'slots']]);
   assert.equal(slot.options.inject().mounted, true);
   assert.equal(slot.options.inject().remote.ecpanPolicy, ctx.remote.ecpanPolicy);
@@ -62,7 +60,8 @@ test('Client 在已授权的嵌套 Context 读取 Remote，并传入普通命名
 test('Remote 挂载失败时注册 mounted=false 的降级面板', async () => {
   const ctx = clientContext({ failMount: true });
   await assert.doesNotReject(() => apply(ctx));
-  const slot = ctx.registrations.find((entry) => entry?.options?.key);
+  const slot = ctx.registrations[0];
+  assert.equal(slot.options.name, ECPAN_CLOUD_POLICY_SLOT);
   assert.equal(slot.options.inject().mounted, false);
   assert.deepEqual(slot.options.inject().remote, {});
   assert.equal(ctx.injections.length, 0);
@@ -85,8 +84,8 @@ test('真实 Cordis Client Context：嵌套 Remote 已授权且面板可渲染',
     });
     client.provide('slots', {
       inject(name, factory) {
-        // 真 Cordis 客户端同样要接受两个出口：详情页 + 云空间页子 slot。
-        assert.ok(name === 'plugins.bundle.config' || name === 'ecpan-cloud.policy', `unexpected slot ${name}`);
+        // 唯一出口是云空间子 slot；详情页那一处已移除。
+        assert.equal(name, 'ecpan-cloud.policy', `unexpected slot ${name}`);
         factory();
       },
       register(options, component) { registrations.push({ options, component }); return () => {}; },
@@ -95,8 +94,9 @@ test('真实 Cordis Client Context：嵌套 Remote 已授权且面板可渲染',
     await client.plugin(clientGateway);
     await client.plugin({ inject: clientInject, apply });
 
-    const slot = registrations.find((entry) => entry?.options?.key);
-    assert.equal(slot.options.key, BUNDLE);
+    const slot = registrations.find((entry) => entry?.options?.name === 'ecpan-cloud.policy');
+    assert.ok(slot, `cloud-space outlet missing: ${registrations.map((e) => e?.options?.name).join(',')}`);
+    assert.equal(registrations.length, 1, 'the policy panel must register exactly once');
     assert.equal(slot.options.inject().mounted, true);
     await TestRenderer.act(async () => {
       tree = TestRenderer.create(React.createElement(slot.component, {

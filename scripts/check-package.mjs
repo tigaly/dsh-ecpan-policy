@@ -81,7 +81,11 @@ assert.deepEqual(exported.ECPAN_POLICY_REMOTE_METHODS, [
 const client = await readFile(resolve(root, 'lib/client.js'), 'utf8');
 assert.ok(client.includes('window.__ModuleLoader__.load'));
 assert.ok(client.includes(manifest.name));
-assert.ok(client.includes('plugins.bundle.config'), 'the panel must register on the plugin detail slot');
+// 策略配置只有一个面：左侧「云空间」页的子 slot。插件详情页曾经也渲染同一块面板，
+// 用户看到的是"同一个配置出现在两个地方"，所以现在两头都钉：云空间必须有，详情页必须没有。
+assert.ok(client.includes('ecpan-cloud.policy'), 'the panel must register on the Cloud Space slot');
+assert.ok(!client.includes('plugins.bundle.config'),
+  'the panel must not be rendered on the plugin detail page again (it duplicates the Cloud Space entry)');
 assert.ok(!/node:(fs|path|crypto|os)/.test(client), 'client bundle must stay browser-safe');
 const panelSource = await readFile(resolve(root, 'src/client/panel.mjs'), 'utf8');
 assert.ok(!panelSource.includes('new-chat-key') && !panelSource.includes('chatKeyPlaceholder'),
