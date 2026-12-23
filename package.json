@@ -3,6 +3,14 @@
   "version": "0.1.4",
   "private": false,
   "description": "Per-chat policy for the Cloud Space (Ecpan) channel of the official DeepSeek Harness IM stack: command permission, group free response and the steer gate, plus an editor panel.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tigaly/dsh-ecpan-policy.git"
+  },
+  "homepage": "https://github.com/tigaly/dsh-ecpan-policy#readme",
+  "bugs": {
+    "url": "https://github.com/tigaly/dsh-ecpan-policy/issues"
+  },
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
