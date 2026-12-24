@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cloud Space policy and allowlists",
+    "description": "Per-chat command permission, in-group free response and the steer gate for Cloud Space chats, presented as people and group allowlists. Configured on the Cloud Space page in the left navigation. One of three Cloud Space plugins: install it together with the connector and cloud content.",
+    "detail": "docs/DETAIL.md"
+  }
+}

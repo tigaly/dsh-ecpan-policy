@@ -2,6 +2,30 @@
 
 云空间（Ecpan）通道的**逐会话策略**插件：命令权限、群内免 @、steer 门槛；面板以「人白名单 + 群白名单」呈现，不要求用户理解会话键。
 
+## ⚠️ 必须三个包一起装，单独装一个不能工作
+
+云空间能力拆成三个插件，它们**互相依赖、共享同一条 IM 连接**：
+
+| 包 | 负责 | 缺了它会发生什么 |
+|---|---|---|
+| [`@tigaly/dsh-im-connector-ecpan`](https://github.com/tigaly/dsh-im-connector-ecpan) | 官方 IM 连接器：唯一持有本机 CDP 连接，发布 `ecpanMessaging` / `ecpanClient` | 另外两个包永远 `pending`——没有连接可复用，什么都跑不起来 |
+| [`@tigaly/dsh-ecpan-policy`](https://github.com/tigaly/dsh-ecpan-policy) | 逐会话策略 + 人/群白名单 | 私聊与群消息按默认拒绝处理；白名单在界面上无法配置 |
+| [`@tigaly/dsh-ecpan-cloud`](https://github.com/tigaly/dsh-ecpan-cloud) | 云内容：个人/群空间、知识库、协作文档、WPS、Grant 授权 | 左侧没有「云空间」页；云内容完全不可读 |
+
+一条命令装齐（推荐）：
+
+```powershell
+pnpm --dir $env:DSH_HOME\profiles\desktop add @tigaly/dsh-im-connector-ecpan @tigaly/dsh-ecpan-policy @tigaly/dsh-ecpan-cloud
+```
+
+装完**重启 DSH**：插件清单在进程生命周期内缓存，刷新页面不够。
+
+## 配置入口在左侧「云空间」页，不在插件详情页
+
+云空间的全部配置——账号与连接、知识库来源、云内容开关、**人与群白名单**、Grant 授权——都在**左侧导航 →「云空间」**这一页里。
+
+三个包的**插件详情页只显示说明文档与「包含的组件」**，那里没有配置表单是**正常的**，不是加载失败。这样设计是为了让同一份配置只有一个入口：详情页再放一份，会让人以为改了两个地方。
+
 ## 前置条件与装载顺序
 
 1. DSH 桌面端 release line 必须满足 `engines.dsh`（当前 `^0.3.0-rc.2`）。
@@ -120,7 +144,7 @@ Remote 面板依赖：`@deepseek-ai/dsh-typert-protocol`（可选 peer）存在�
 
 ## 管理面板：人 + 群白名单
 
-`src/client/` 注册在插件详情页的 `plugins.bundle.config` 槽位，key 为本包包名。页面只有「搜索关键字」输入框，**没有会话键或用户 id 输入框**：
+`src/client/` 把面板注册进**左侧「云空间」页**保留的子槽位 `ecpan-cloud.policy`（由 `@tigaly/dsh-ecpan-cloud` 声明并渲染），**不在插件详情页**。页面只有「搜索关键字」输入框，**没有会话键或用户 id 输入框**：
 
 1. **人白名单（私聊）**：按人名或手机号搜索；选中结果显示为「姓名（掩码手机号）」chip，可切换「仅对话 / 命令」或移除。旧私聊记录的全部 `users[]` 都展开显示；同一人出现在多条记录时标注可读的「所在私聊」，多人记录中删除一人只更新该项，绝不连带删除其他用户。
 2. **群白名单**：按群名搜索；选中结果显示为群名 chip。点击群名进入该群的成员、免 @、steer 与仅私聊命令设置。
