@@ -226,7 +226,8 @@ test('群内免 @ 开启时自行投递，并复用 router 的会话键、owner 
   assert.deepEqual(outcome, { kind: 'handled', by: 'ecpan-policy', sessions: [`${key}#0`] });
   const record = h.sessions.records.get(key);
   assert.equal(record.owner, ECPAN_CONVERSATION_OWNER);
-  assert.deepEqual(record.bindings, [{ chat: 'ecpan:app|g456', writable: true, home: true }]);
+  assert.equal(record.chat, 'ecpan:app|g456');
+  assert.equal(record.bindings, undefined);
   assert.equal(record.output, ECPAN_FINAL_TEXT_OUTPUT);
   assert.deepEqual(event.deliverCalls, [{
     target: `${key}#0`,
