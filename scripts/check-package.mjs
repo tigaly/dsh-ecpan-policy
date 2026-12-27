@@ -23,7 +23,7 @@ assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-api-remotes'),
 // The compatibility gate: a wrong release line makes DSH refuse to activate the
 // row, and an inactive policy row silently means "no per-chat policy at all".
 assert.equal(manifest.engines?.node, '>=22.19');
-assert.equal(manifest.engines?.dsh, '^0.3.0-rc.2');
+assert.equal(manifest.engines?.dsh, '^0.3.0-rc.2 || ^0.4.0-rc.1');
 for (const peer of ['@deepseek-ai/cordis', '@deepseek-ai/cordis-plugin-im-core', '@deepseek-ai/dsh-typert-protocol']) {
   assert.ok(manifest.peerDependencies?.[peer], `missing peer dependency ${peer}`);
 }
