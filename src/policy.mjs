@@ -188,6 +188,7 @@ export const POLICY_UNCONFIGURED = Object.freeze({
   configured: false,
   mode: DEFAULT_POLICY_MODE,
   allowedSender: false,
+  admitted: false,
   canExecuteCommands: false,
   freeResponse: false,
   steerRequiresCommand: false,
@@ -199,12 +200,15 @@ export const POLICY_UNCONFIGURED = Object.freeze({
  *
  * - 命令权限永远需要显式 `canExecuteCommands: true`（两种模式下都 fail-closed，
  *   旧侧"开放模式的默认命令权限"字段本轮没有迁移，缺省即拒绝）。
- * - 群内免 @ 在 `open` 模式下对全部成员生效，在 `allowlist` 模式下只对名单内的人生效。
+ * - 准入（admitted）：发送者在 users 名单内即准入；只有明确的群聊（`direct === false`）
+ *   且 `mode === 'open'` 时才对任意发送者准入。直聊（`direct === true`）或类型未知
+ *   （`direct` 省略/非法）时 open 不生效，仍然要求发送者在名单内（fail-closed）。
+ * - 群内免 @ 只对已准入者生效（`freeResponse` 跟随 `admitted`）。
  * @param {object|null} record - 该聊天的记录。
- * @param {{ senderId?: unknown }} options - 发送者标识。
+ * @param {{ senderId?: unknown, direct?: unknown }} options - 发送者标识与聊天类型。
  * @returns {object} 冻结的求值结果。
  */
-export function resolvePolicy(record, { senderId } = {}) {
+export function resolvePolicy(record, { senderId, direct } = {}) {
   if (!record) return POLICY_UNCONFIGURED;
   const users = Array.isArray(record.users) ? record.users : [];
   const entry = typeof senderId === 'string'
@@ -212,12 +216,15 @@ export function resolvePolicy(record, { senderId } = {}) {
     : undefined;
   const allowedSender = entry !== undefined;
   const openMode = record.mode === 'open';
+  // 未传/未知 direct → 严格要求 entry；只有明确的群聊（direct === false）才吃 open。
+  const admitted = allowedSender || (direct === false && openMode);
   return Object.freeze({
     configured: true,
     mode: openMode ? 'open' : DEFAULT_POLICY_MODE,
     allowedSender,
+    admitted,
     canExecuteCommands: entry?.canExecuteCommands === true,
-    freeResponse: record.freeResponse === true && (openMode || allowedSender),
+    freeResponse: record.freeResponse === true && admitted,
     steerRequiresCommand: record.steerRequiresCommand === true,
     privateOnlyCommands: record.privateOnlyCommands === true,
   });

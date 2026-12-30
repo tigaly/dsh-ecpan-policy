@@ -218,10 +218,25 @@ test('真实 Typert/Gateway：八个 direct 端点完成目录搜索/名称解�
     (error) => error?.code === 'ecpan-policy-unknown-bot' && error?.isDSHRemoteError !== true,
   );
 
-  assert.equal(success(await remote.ecpanPolicy.status()).backend, 'memory');
+  const status = success(await remote.ecpanPolicy.status());
+  assert.equal(status.backend, 'memory');
+  assert.equal(status.contractVersion, 1);
+  assert.equal(status.admission, true);
+  assert.equal(status.admissionContractVersion, 1);
+  assert.equal(status.connectorGate, 'unsupported');
+  assert.equal(markers.some((marker) => marker.method === 'admissionSnapshot'), false);
+  assert.equal(markers.some((marker) => marker.method === 'onChange'), false);
+  // Host 本地表面（connector 通过 ctx.ecpanPolicy 使用）具备准入契约成员。
+  assert.equal(host.ecpanPolicy.admission, true);
+  assert.equal(host.ecpanPolicy.admissionContractVersion, 1);
+  assert.deepEqual(host.ecpanPolicy.admissionSnapshot(), { version: 1, revision: 0, records: [] });
+  let changeEvents = 0;
+  const offChange = host.ecpanPolicy.onChange(() => { changeEvents += 1; });
   assert.equal(success(await remote.ecpanPolicy.get(CHAT)), null);
   const written = success(await remote.ecpanPolicy.set(CHAT, PATCH));
   assert.deepEqual(written, { chatKey: CHAT, ...PATCH });
+  assert.equal(changeEvents, 1, 'Remote set 成功必须同步通知 onChange');
+  assert.deepEqual(host.ecpanPolicy.admissionSnapshot(), { version: 1, revision: 1, records: [written] });
   assert.deepEqual(success(await remote.ecpanPolicy.get(CHAT)), written);
   assert.deepEqual(success(await remote.ecpanPolicy.list()), [written]);
   assert.deepEqual(host.ecpanPolicy.get(CHAT), written, 'Client 写操作必须到达真实 Host store');
@@ -240,6 +255,8 @@ test('真实 Typert/Gateway：八个 direct 端点完成目录搜索/名称解�
     assert.equal(refused.error?.code, 'ecpan-policy-invalid');
   }
   assert.deepEqual(host.ecpanPolicy.get(CHAT), written, '任何非法写入都不能改变 Host 记录');
+  assert.equal(changeEvents, 1, '非法写入不得触发 onChange');
+  assert.equal(host.ecpanPolicy.admissionSnapshot().revision, 1);
   await assert.rejects(
     host.ecpanPolicy.set(CHAT, { freeResponse: 1 }),
     (error) => error?.code === 'ecpan-policy-invalid'
@@ -248,6 +265,10 @@ test('真实 Typert/Gateway：八个 direct 端点完成目录搜索/名称解�
   );
 
   assert.deepEqual(success(await remote.ecpanPolicy.removeChat(CHAT)), { chatKey: CHAT, removed: true });
+  assert.equal(changeEvents, 2, 'Remote remove 成功必须同步通知 onChange');
+  assert.deepEqual(host.ecpanPolicy.admissionSnapshot(), { version: 1, revision: 2, records: [] });
+  offChange();
+  offChange();
   assert.equal(success(await remote.ecpanPolicy.get(CHAT)), null);
   assert.deepEqual(success(await remote.ecpanPolicy.list()), []);
 });
@@ -256,6 +277,8 @@ test('真实 ClientRemote 接入人/群面板：搜索→选择→Host 映射、
   const { host, remote } = await createRemoteHarness(t);
   const tree = await renderPanel(t, remote);
   assert.equal(byTestId(tree, 'remote-missing').length, 0);
+  assert.equal(byTestId(tree, 'gate-inactive').length, 1, '连接器不支持闸门时面板必须提示');
+  assert.equal(byTestId(tree, 'gate-official-note').length, 1);
   assert.equal(byTestId(tree, 'people-section').length, 1);
   assert.equal(byTestId(tree, 'new-chat-key').length, 0);
 

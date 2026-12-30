@@ -1,11 +1,19 @@
 import { isDeepStrictEqual } from 'node:util';
 
 /**
- * `im/message` 前置判定：命令权限、群内免 @、steer 门槛。
+ * `im/message` 前置判定：入站准入（第二道防线）、命令权限、群内免 @、steer 门槛。
  *
- * 三项以外的消息一律 `next()`，交给连接器的 router（它只处理 `addressed`）
- * 和官方 session-commands。这里没有"顺手接管"的兜底路径：双 owner 会让同一个
- * 聊天出现两条会话/两次投递。
+ * 准入门禁位于**所有**分支之前：策略不可用（`unavailable`）或该发送者未被准入
+ * （`admitted !== true`，含空名单/无记录/直聊 users=[]/群 allowlist 未命中）
+ * 一律静默 `{ kind: 'ignored', reason: 'ecpan-policy-denied' | 'ecpan-policy-unavailable' }`，
+ * 不调用 `next()`/`reply()`/`deliver()`/`sessions.ensure()`——被拒消息不得入库、
+ * 不得发事件、不得建会话或自动回复。真正的第一道门禁在 connector 的官方 source
+ * 派生（policy 名单外的聊天根本不会进入 `im/message`）；本处理器只是 HMR/漏配
+ * source 时的第二道防线。
+ *
+ * 已准入但本次不归 policy 投递的消息 `next()` 交给连接器的 router（它只处理
+ * `addressed`）和官方 session-commands。这里没有"顺手接管"的兜底路径：双 owner
+ * 会让同一个聊天出现两条会话/两次投递。
  */
 
 /** 处理结果的归属标识。 */
@@ -28,6 +36,8 @@ export function ecpanConversationKey(chatKey) {
 export const POLICY_TEXTS = Object.freeze({
   commandDenied: '你可以发送普通消息，但没有执行命令的权限。请联系管理员在「云空间策略」面板中，为当前会话开启你的命令权限后重试。',
   privateOnly: '该命令仅支持私聊使用，群聊里不会执行。请在与机器人的私聊中重试。',
+  // 0.1.10 的存储不可用提示文案；0.2.0 起未准入/不可用一律静默拒绝，不再发送该文案。
+  // 常量保留导出以免破坏既有 API。
   unavailable: '云空间策略数据不可用，已按安全默认拒绝本次操作。请检查 DSH 日志中的 ecpan-policy 记录后重试。',
 });
 
@@ -51,7 +61,8 @@ function rawDispatchOf(ctx, event) {
   if (typeof ctx?.imConnector?.list !== 'function') return undefined;
   return ctx.imConnector.list().find((bot) => bot.platform === 'ecpan'
     && bot.satoriId === event.bot.id
-    && `im-connector:${bot.id}` === event.source.id)?.access?.dispatch;
+    && (event.source?.id === `im-connector:${bot.id}`
+      || (typeof event.source?.id === 'string' && event.source.id.startsWith(`im-connector:${bot.id}|policy|`))))?.access?.dispatch;
 }
 
 function outputOf(ctx, event) {
@@ -129,25 +140,24 @@ export function createEcpanPolicyHandler({ ctx, store, logger, texts = POLICY_TE
     const chatKey = message?.chat?.key;
     if (typeof chatKey !== 'string' || chatKey.length === 0) return next();
 
-    const direct = message.chat?.ref?.type === 'direct';
+    const refType = message.chat?.ref?.type;
+    const direct = refType === 'direct';
+    const group = refType === 'group';
     const senderId = message.sender?.id;
     const addressed = message.addressed === true;
     const isCommand = message.command !== undefined && addressed;
 
     let state;
     try {
-      state = await store.resolve(chatKey, senderId);
+      state = await store.resolve(chatKey, senderId, { direct: direct ? true : group ? false : undefined });
     } catch (error) {
       logger?.warn?.('[ecpan-policy] 策略求值失败，按 policy-unavailable 处理', error);
       state = { unavailable: true, reason: 'policy-unavailable' };
     }
 
-    if (state.unavailable === true) {
-      // 存储坏了只拒绝"本来会被放行"的东西；不接管普通消息，避免抢走 router 的活。
-      if (!isCommand) return next();
-      await replyDenied(event, texts.unavailable, logger);
-      return handled();
-    }
+    // 门禁：位于所有分支之前。未准入/不可用一律静默拒绝（不 next/reply/ensure/deliver）。
+    if (state?.unavailable === true) return { kind: 'ignored', reason: 'ecpan-policy-unavailable' };
+    if (state?.admitted !== true) return { kind: 'ignored', reason: 'ecpan-policy-denied' };
 
     // 1) 命令权限：私聊限定 + 逐用户 canExecuteCommands。
     if (isCommand) {

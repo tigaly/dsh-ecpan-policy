@@ -27,6 +27,19 @@ test('构建后的 client.js 实际执行并导出完整中文字典与八个 Re
   assert.equal(exported.zh.groupSearchPlaceholder, '输入群名搜索');
   assert.equal(exported.zh.peopleHint.includes('不会连带删除其他人'), true);
   assert.equal(exported.en.title, 'Cloud Space allowlists');
+  assert.equal(exported.zh.personSearchPlaceholder, '输入人名或手机号搜索');
+  assert.equal(exported.zh.groupSearchPlaceholder, '输入群名搜索');
+  // 0.2.0 准入闸门：新增字典 key 在构建产物中必须存在（中英齐全）。
+  for (const key of [
+    'gateLabel', 'gateActive', 'gateInactive', 'gateOfficialNote',
+    'openConfirmText', 'openConfirmYes', 'openConfirmNo',
+  ]) {
+    assert.equal(typeof exported.zh[key], 'string', `zh 缺少 ${key}`);
+    assert.equal(typeof exported.en[key], 'string', `en 缺少 ${key}`);
+  }
+  assert.match(exported.zh.gateActive, /由本名单控制/u);
+  assert.match(exported.zh.gateInactive, /接入闸门未生效/u);
+  assert.match(exported.zh.description, /名单为空时全部拒绝/u);
   assert.equal(exported.translator('zh')('directScope', { name: '李四' }), '所在私聊：李四');
   assert.equal(exported.TYPERT_REMOTE.descriptors.length, 8);
 });

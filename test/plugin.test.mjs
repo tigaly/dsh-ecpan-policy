@@ -107,6 +107,16 @@ test('插件以注入 im 的方式装载，并提供 ctx.ecpanPolicy 与可被�
   assert.deepEqual(plugin.inject, ['im']);
   assert.equal(typeof ctx.ecpanPolicy?.list, 'function');
   assert.equal(ctx.ecpanPolicy.status().backend, 'memory');
+  // 0.2.0 准入契约表面（Host 本地调用；不进 wire 方法表）。
+  assert.equal(ctx.ecpanPolicy.admission, true);
+  assert.equal(ctx.ecpanPolicy.admissionContractVersion, 1);
+  assert.deepEqual(ctx.ecpanPolicy.admissionSnapshot(), { version: 1, revision: 0, records: [] });
+  assert.equal(ctx.ecpanPolicy.status().admission, true);
+  assert.equal(ctx.ecpanPolicy.status().admissionContractVersion, 1);
+  assert.equal(ctx.ecpanPolicy.status().connectorGate, 'unsupported');
+  assert.equal(plugin.ECPAN_ADMISSION_CONTRACT_VERSION, 1);
+  const reasons = [];
+  const off = ctx.ecpanPolicy.onChange((reason) => reasons.push(reason));
   // 官方读取器（自带的 remoteMethods）必须能读到本包手写的原型描述符。
   const markers = remoteMethods(ctx.ecpanPolicy);
   assert.deepEqual(markers.map((marker) => marker.method), [
@@ -124,6 +134,23 @@ test('插件以注入 im 的方式装载，并提供 ctx.ecpanPolicy 与可被�
     privateOnlyCommands: false,
   });
   assert.equal(ctx.ecpanPolicy.list().length, 1);
+  assert.deepEqual(reasons, ['set']);
+  const snap = ctx.ecpanPolicy.admissionSnapshot();
+  assert.equal(snap.version, 1);
+  assert.equal(snap.revision, 1);
+  assert.equal(snap.records.length, 1);
+  assert.equal(snap.records[0].chatKey, 'ecpan:app|g456');
+  off();
+  off();
+  await ctx.ecpanPolicy.set('ecpan:app|u123', {
+    mode: 'allowlist',
+    users: [{ id: '123', canExecuteCommands: false }],
+    freeResponse: false,
+    steerRequiresCommand: false,
+    privateOnlyCommands: false,
+  });
+  assert.deepEqual(reasons, ['set'], '退订后不再回调');
+  assert.equal(ctx.ecpanPolicy.admissionSnapshot().revision, 2);
 });
 
 /**
@@ -158,6 +185,14 @@ test('slash 先装载、policy 后装载时：无权限的 /new 得到中文拒�
   // 官方 bundle 之后才装载本插件：cordis 的 prepend 是 unshift（cordis/lib/index.js:839,991），
   // 因此后注册的本监听器落在它前面——这正是本 bundle 必须排在 IM bundle 之后的原因。
   await ctx.plugin(plugin);
+  // 已写入该聊天记录、sender 在 users 内但无命令权限：走「已准入但命令被拒」分支。
+  await ctx.ecpanPolicy.set('ecpan:app|u999', {
+    mode: 'allowlist',
+    users: [{ id: 'u999', canExecuteCommands: false }],
+    freeResponse: false,
+    steerRequiresCommand: false,
+    privateOnlyCommands: false,
+  });
   const event = eventFor(sessions, { chatId: 'u999', addressed: true, senderId: 'u999' });
   event.message.command = { name: 'new', rawInput: '' };
   const outcome = await ctx.waterfall('im/message', event, async () => ({ kind: 'ignored' }));
@@ -166,6 +201,25 @@ test('slash 先装载、policy 后装载时：无权限的 /new 得到中文拒�
     '你可以发送普通消息，但没有执行命令的权限。请联系管理员在「云空间策略」面板中，为当前会话开启你的命令权限后重试。',
   ]);
   assert.deepEqual(order, [], '被拒绝的命令绝不能到达官方命令插件');
+});
+
+test('未配置发送者的 /new 静默拒绝（ecpan-policy-denied），slash 不执行也不回复', async (t) => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const sessions = sessionHost();
+  ctx.provide('im', { sessions, outputs: { register: () => () => {}, get: () => undefined } });
+  ctx.provide('imConnector', { list: () => [] });
+  const order = [];
+  await registerSessionCommandsLike(ctx, order);
+  await ctx.plugin(plugin);
+  const event = eventFor(sessions, { chatId: 'u999', addressed: true, senderId: 'u999' });
+  event.message.command = { name: 'new', rawInput: '' };
+  const outcome = await ctx.waterfall('im/message', event, async () => ({ kind: 'ignored' }));
+  assert.deepEqual(outcome, { kind: 'ignored', reason: 'ecpan-policy-denied' });
+  assert.deepEqual(event.replies, []);
+  assert.deepEqual(order, [], '名单外的命令绝不能到达官方命令插件');
+  assert.equal(sessions.records.size, 0);
+  assert.equal(sessions.deliveries.length, 0);
 });
 
 test('policy 早装载、slash 后装载时：无权限的 /new 会被官方命令插件执行（失败模式回归）', async (t) => {
@@ -253,17 +307,42 @@ test('storageDomain 在装载时就绪时，策略落在 ecpan_policy 域', asyn
   assert.equal(ECPAN_POLICY_DOMAIN.name, 'ecpan_policy');
 });
 
-test('没有 storageDomain 时插件照常装载，命令权限仍然生效', async (t) => {
+test('没有 storageDomain 时插件照常装载；已准入但无命令权限的 /new 仍被拒并说明原因', async (t) => {
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
   const sessions = sessionHost();
   ctx.provide('im', { sessions, outputs: { register: () => () => {}, get: () => undefined } });
   ctx.provide('imConnector', { list: () => [] });
   await ctx.plugin(plugin);
+  await ctx.ecpanPolicy.set('ecpan:app|u999', {
+    mode: 'allowlist',
+    users: [{ id: 'u999', canExecuteCommands: false }],
+    freeResponse: false,
+    steerRequiresCommand: false,
+    privateOnlyCommands: false,
+  });
   const event = eventFor(sessions, { chatId: 'u999', addressed: true, senderId: 'u999' });
   event.message.command = { name: 'new', rawInput: '' };
   const outcome = await ctx.waterfall('im/message', event, async () => ({ kind: 'ignored' }));
   assert.equal(outcome.kind, 'handled');
   assert.equal(event.replies.length, 1);
   assert.match(event.replies[0], /没有执行命令的权限/u);
+});
+
+test('connectorGate 能力探测：连接器带 installEcpanPolicyGate → supported；旧连接器 → unsupported', async (t) => {
+  const supported = new Context();
+  t.after(() => supported.fiber.dispose());
+  supported.provide('im', { sessions: sessionHost(), outputs: { register: () => () => {}, get: () => undefined } });
+  supported.provide('imConnector', { list: () => [], installEcpanPolicyGate() {} });
+  await supported.plugin(plugin);
+  assert.equal(supported.ecpanPolicy.status().connectorGate, 'supported');
+  assert.equal(supported.ecpanPolicy.status().admission, true);
+  assert.equal(supported.ecpanPolicy.status().admissionContractVersion, 1);
+
+  const legacy = new Context();
+  t.after(() => legacy.fiber.dispose());
+  legacy.provide('im', { sessions: sessionHost(), outputs: { register: () => () => {}, get: () => undefined } });
+  legacy.provide('imConnector', { list: () => [] });
+  await legacy.plugin(plugin);
+  assert.equal(legacy.ecpanPolicy.status().connectorGate, 'unsupported');
 });

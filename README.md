@@ -1,6 +1,8 @@
 # @tigaly/dsh-ecpan-policy
 
-云空间（Ecpan）通道的**逐会话策略**插件：命令权限、群内免 @、steer 门槛；面板以「人白名单 + 群白名单」呈现，不要求用户理解会话键。
+云空间（Ecpan）通道的**逐会话策略与入站准入**插件：**人与群白名单就是入站闸门**（名单为空 = 全部拒绝，未加入的人/群消息不会被接收、不会入库、不会创建会话、不会自动回复），并继续提供命令权限、群内免 @、steer 门槛；面板以「人白名单 + 群白名单」呈现，不要求用户理解会话键。
+
+> 0.2.0 起需与 `@tigaly/dsh-im-connector-ecpan` **0.2.0 成对升级**：本包通过 `ctx.ecpanPolicy` 准入契约（`admission` / `admissionContractVersion` / `admissionSnapshot()` / `onChange()`）向连接器提供名单快照，连接器据此派生官方 IM source 做真正的前置入站准入。面板顶部会显示闸门状态；连接器版本不匹配或服务未就绪时显示未生效警告。
 
 ## ⚠️ 必须三个包一起装，单独装一个不能工作
 
@@ -9,7 +11,7 @@
 | 包 | 负责 | 缺了它会发生什么 |
 |---|---|---|
 | [`@tigaly/dsh-im-connector-ecpan`](https://github.com/tigaly/dsh-im-connector-ecpan) | 官方 IM 连接器：唯一持有本机 CDP 连接，发布 `ecpanMessaging` / `ecpanClient` | 另外两个包永远 `pending`——没有连接可复用，什么都跑不起来 |
-| [`@tigaly/dsh-ecpan-policy`](https://github.com/tigaly/dsh-ecpan-policy) | 逐会话策略 + 人/群白名单 | 私聊与群消息按默认拒绝处理；白名单在界面上无法配置 |
+| [`@tigaly/dsh-ecpan-policy`](https://github.com/tigaly/dsh-ecpan-policy) | 逐会话策略 + 人/群白名单（入站准入的唯一权威） | 连接器在策略包缺席时回退官方 `access.chats`；策略包已装但服务未出现则 fail-closed（无任何 ecpan source）；名单无法在界面上配置 |
 | [`@tigaly/dsh-ecpan-cloud`](https://github.com/tigaly/dsh-ecpan-cloud) | 云内容：个人/群空间、知识库、协作文档、WPS、Grant 授权 | 左侧没有「云空间」页；云内容完全不可读 |
 
 一条命令装齐（推荐）：
@@ -33,15 +35,16 @@ pnpm --dir $env:DSH_HOME\profiles\desktop add @tigaly/dsh-im-connector-ecpan @ti
 3. 本机云空间桌面客户端必须已登录，并仅在本机 `127.0.0.1:9222` 开启 CDP。
 4. 本包与连接器的 patch 行必须排在官方 `@deepseek-ai/dsh-im-bundle` **之后**；顺序错误会让命令权限失效，详见下文。
 
-它补的是官方 IM 架构里明确缺的三件事：
+它补的是官方 IM 架构里明确缺的四件事（入站准入 + 命令权限 + 免 @ + steer 门槛）：
 
 | 缺口 | 官方为什么不够 | 本插件怎么补 |
 |---|---|---|
 | 逐聊天/逐用户命令权限 | `dsh-im-session-commands` 的 `allow/admins` 是插件行级配置，没有 per-chat 维度 | `im/message` 前置监听器：命中 `message.command` 时查该会话该用户的记录，拒绝则回一条中文文案并 `{kind:'handled'}` |
 | 群内免 @ | `addressed = direct \|\| mentions.self` 在入库时硬编码，ecpan router 只处理 `addressed` | 同一监听器判定 `addressed === false` 且该会话 `freeResponse` 为真时，自行投递到 `conversation:<chatKey>` |
 | 每聊的 steer 门槛 | `dispatch.delivery` 没有权限概念 | 同一条消息若本应按 `steer` 投递而发送者无命令权限、且该会话 `steerRequiresCommand` 为真，改投 `followup` |
+| 入站准入（谁能触发机器人） | 官方只有 Bots 页的 `access.chats` 聊天白名单，没有 per-chat 成员名单与空名单全拒语义 | 连接器 0.2.0 在 policy 激活时只按本包记录派生每聊天 source（`im-connector:<botId>\|policy\|<chatId>`）；名单外消息在官方 admission 层就被丢弃 |
 
-三项以外**一律 `next()`**：普通消息、有权限的命令、未开启免 @ 的群消息都交回连接器的 router 与官方命令行插件，避免双 owner。
+**准入优先于一切分支**：策略服务不可用、存储损坏/未就绪、该发送者未被名单准入（含空名单、直聊 `users=[]`、群 `allowlist` 未命中）时，处理器静默返回 `{kind:'ignored', reason:'ecpan-policy-denied' | 'ecpan-policy-unavailable'}`，**不** `next()`、不回复、不建会话、不投递。只有已准入的发送者才进入后续判定；已准入但本次不归本插件投递的消息（普通消息、有权限的命令、未开启免 @ 的群消息）才 `next()` 交回连接器的 router 与官方命令行插件，避免双 owner。
 
 ## 安装（由主 agent 执行）
 
@@ -62,7 +65,7 @@ Remote 面板依赖：`@deepseek-ai/dsh-typert-protocol`（可选 peer）存在�
 - 官方命令插件 `im-session-commands` 同样用 `prepend` 注册（`@deepseek-ai/dsh-im-session-commands/src/index.ts:35-36`），并且命中内置命令（`/stop /clear /new /status /help` 与 passthrough）会**真的执行**并返回 `handled`（同包 `src/commands.ts:147-197`）——排在它之后的本插件再也看不到那条命令。
 - 因此本包所在的行**必须排在同一 profile 的 `@deepseek-ai/dsh-im-bundle` 之后**：bundle 列表中本包排在 IM bundle 之后，`cordis.patch.yml` 只用 `insert` 追加、不改动、不重排官方行。这样本包的 apply 晚于 `im-session-commands`，它的 `unshift` 落在最前。
 - **顺序反了的后果**（已被回归测试固定，不是口头声明）：无权限发送者的 `/new` 会被官方命令插件抢先执行，命令权限形同虚设。`test/plugin.test.mjs` 用一正一反两条用例锁住这件事——「slash 先装载、policy 后装载 ⇒ 中文拒绝且 slash 未执行」与「policy 早装载、slash 后装载 ⇒ `/new` 被执行（失败模式回归）」。
-- **装后自检**：用一个没有命令权限的账号在私聊里发 `/new`，应收到中文拒绝文案；若命令被执行了，说明装载顺序反了。
+- **装后自检**：先把一个账号加入「云空间 → 人与群白名单」的私聊名单（准入），但保持其 `canExecuteCommands:false`，再用它发 `/new`，应收到中文拒绝文案；若命令被执行了，说明装载顺序反了。**不在名单里的账号发任何消息（包括命令）都应静默无回复、不建会话**——那是入站闸门在拒绝。
 
 #### 不要隔离 `im`
 
@@ -80,23 +83,28 @@ Remote 面板依赖：`@deepseek-ai/dsh-typert-protocol`（可选 peer）存在�
 ```json
 {
   "mode": "allowlist",
-  "users": [{ "id": "u123456", "canExecuteCommands": true }],
+  "users": [{ "id": "1001", "canExecuteCommands": true }],
   "freeResponse": false,
   "steerRequiresCommand": true,
   "privateOnlyCommands": false
 }
 ```
 
-求值语义（**全部 fail-closed**，与旧 `access-policy.mjs` 的 `DENY_SCOPE` 同源）：
+记录仍只有五个字段（`mode`、`users`、`freeResponse`、`steerRequiresCommand`、`privateOnlyCommands`），**不新增** `admitted`/`chatType`/`enabled` 等字段。真实 ID 规则：聊天键 `"<satoriId>|<chatId>"` 恰好 2 段，直聊 `u` + 裸 uid、群 `g` + 裸 groupId；`users[].id` 是**裸 `sender.id`**（如 `"1001"`，不带 `u` 前缀）。带前缀的值原样保存但永远匹配不到官方裸 `sender.id` → 该条不放行（fail-closed，不会自动去前缀）。
+
+求值语义（**入站准入全部 fail-closed**）：
 
 | 字段 | 语义 |
 |---|---|
-| 未配置 / 记录损坏 / 存储不可用 | 命令一律拒绝；不免 @；steer 不降级（按官方行为放行给 router） |
+| 未配置 / 记录损坏 / 存储不可用 / 空名单 | **入站准入拒绝**：不生成 source、消息不入库不发事件；处理器作为第二道防线静默 `ignored`（不 next、不回复、不建会话、不投递） |
+| 直聊名单 | 仅当该直聊记录 `users` 非空且 `sender.id` 在 `users` 内才准入；直聊 `users=[]` 或 `mode:"open"`+`users=[]` 一律拒绝（`open` 只对群生效） |
+| 群 `mode: "allowlist"`（默认） | 只有 `users` 内的成员准入；`users=[]` 时整群拒绝 |
+| 群 `mode: "open"` | 本群任意成员准入（`users:[]` 是唯一允许的空名单分支），仍只限本群、不越过其他聊天 |
 | `users[].canExecuteCommands` | 命令只有显式 `true` 才放行。两种模式下都不存在"默认允许"——旧侧的 `defaultCanExecuteCommands` 本轮没有迁移 |
-| `mode: "allowlist"` | 群内免 @ 只对名单内成员生效 |
-| `mode: "open"` | 群内免 @ 对该会话全部成员生效；命令仍需显式授权 |
-| `freeResponse` | 群聊且 `addressed === false` 时是否自己搭话 |
-| `steerRequiresCommand` | 是否只允许有命令权限的成员 `steer`。它**只降级、不创造投递**：作用对象是「本来就会发生投递」的两条路径——官方 router 接手的 `addressed` 消息，以及本插件在 `freeResponse` 打开时接手的未 @ 群消息；命中者改投 `followup`，不打断当前轮。`freeResponse` 关着的未 @ 群消息一律原样放行，门槛不会把它变成一次投递 |
+| `freeResponse` | 仅对**已准入**成员生效：群聊非 `direct`、`addressed === false` 且本字段为真时由本插件自行搭话。`freeResponse:true` 不会让名单外成员准入 |
+| `steerRequiresCommand` | 仅影响已准入消息的投递模式：是否只允许有命令权限的成员 `steer`。它**只降级、不创造投递**：作用对象是「本来就会发生投递」的两条路径——官方 router 接手的 `addressed` 消息，以及本插件在 `freeResponse` 打开时接手的未 @ 群消息；命中者改投 `followup`，不打断当前轮。`freeResponse` 关着的未 @ 群消息一律原样放行，门槛不会把它变成一次投递 |
+
+`canExecuteCommands`、`freeResponse`、`steerRequiresCommand`、`privateOnlyCommands` **都不参与准入**（不改变 source 的 chats/users）：它们只决定已准入者的命令权限、群免 @ 与 steer 降级。
 
 #### 投递判据（一句话：先问"这条本来会不会投递"，再谈模式）
 
@@ -119,7 +127,8 @@ Remote 面板依赖：`@deepseek-ai/dsh-typert-protocol`（可选 peer）存在�
 
 - 命令无权限：`你可以发送普通消息，但没有执行命令的权限。请联系管理员在「云空间策略」面板中，为当前会话开启你的命令权限后重试。`
 - 命令仅限私聊：`该命令仅支持私聊使用，群聊里不会执行。请在与机器人的私聊中重试。`
-- 策略不可用：`云空间策略数据不可用，已按安全默认拒绝本次操作。请检查 DSH 日志中的 ecpan-policy 记录后重试。`
+
+以上两条只对**已准入**发送者发送。0.1.10 的「策略不可用」文案常量 `POLICY_TEXTS.unavailable` 仍保留导出，但 0.2.0 起策略不可用/未准入一律静默拒绝，不再发送任何拒绝文案。
 
 ## Host 服务 `ctx.ecpanPolicy`
 
@@ -129,10 +138,27 @@ Remote 面板依赖：`@deepseek-ai/dsh-typert-protocol`（可选 peer）存在�
 | `set(chatKey, patch)` | 新增或补丁合并，返回写入后的记录 |
 | `list()` | 全部已配置会话，按 `chatKey` 升序 |
 | `remove(chatKey)` | `{ chatKey, removed }` |
-| `status()` | `{ version, backend: 'storage'\|'memory', available, chats, damaged[], contractVersion }` |
+| `status()` | `{ version, backend: 'storage'\|'memory', available, chats, damaged[], contractVersion, admission: true, admissionContractVersion: 1, connectorGate: 'supported'\|'unsupported'\|'absent' }`；永不抛错 |
 | `directoryBots()` | 列出已连接机器人及仅有离线策略的历史机器人；含 `botId / satoriId / label / connected / ready` |
 | `searchDirectory(botId, keyword, scope)` | 通过 `ctx.ecpanClient` 按人名/手机号搜索人，或按群名搜索群；返回可读 label、裸 id 和仅供内部写回的 chatKey |
 | `resolveDirectory(botId, scope, ids)` | 通过 `userInfo` / `groupInfo` 把已保存裸 id 解析为可读 chip 名称 |
+| `admission` | 只读能力标志，恒为 `true`（0.1.10 没有） |
+| `admissionContractVersion` | 握手版本，恒为 `1`（常量 `ECPAN_ADMISSION_CONTRACT_VERSION` 也从包入口导出） |
+| `admissionSnapshot()` | 同步、永不抛：`{ version: 1, revision: number, records: PolicyRecord[] }`，`records` 为 `store.list()` 的公开记录（按 `chatKey` 升序，调用方不得改写）。store 已关闭或 `list()` 抛错时返回 `{ version: 1, revision: store.revision, records: [] }`（fail-closed）；损坏行不在其中。不做过滤/准入求值 |
+| `onChange(listener)` | 登记 `(reason: 'set' \| 'remove' \| 'hydrate') => void` 监听器，不重放当前状态，返回幂等退订函数；非函数抛 `ecpan-policy-invalid`。通知发出时落盘已成功、内存已提交，回调里读 `admissionSnapshot()` 即新状态 |
+
+`ECPAN_POLICY_REMOTE_METHODS` 仍为 8 个（`get, list, remove, set, status, directoryBots, searchDirectory, resolveDirectory`）；`admissionSnapshot`/`onChange` 只供 Host 本地调用，**不进** Remote wire 方法表。Remote 控制器对象在 Host 本地同样带这 4 个成员；Remote 注册失败回落裸 service 时行为一致。
+
+### 准入契约与生命周期（与连接器 0.2.0 成对）
+
+- **唯一权威**：policy 0.2.0 闸门激活（连接器 `ecpanPolicyMode === 'policy'`）时，ecpan 入站准入只由 `ecpan_policy` 存储域中的有效记录派生；官方 Bots 页 `access.chats` 不参与准入（但仍必须是非空合法值，仅作回退规则）。
+- **写路径**：`set`/`remove` 全部串行化：校验（入队前）→ 先落盘 `put`/`delete` → 成功后再更新内存 → `revision += 1` → 同步 `notify`。落盘失败抛 `ecpan-policy-unavailable`，内存/`damaged`/`revision`/通知**零变更**，旧规则继续生效。`remove` 不存在记录返回 `removed:false`，不写盘、不通知、不增 revision。并发写入不丢更新、不乱序通知。
+- **revision**：每次有效提交（成功 set、`removed:true` 的 remove、改变记录集的 hydrate）单调 +1；不持久化、不跨进程。
+- **hydrate**：记录集变化时 `revision += 1` 并通知 `'hydrate'`；无变化不通知、不增 revision。读失败清空 records/damaged 并退化为 `memory`（外层返回 `'memory'`，不抛）；空存储/损坏行/存储不可用一律无 source → 全拒。
+- **热生效**：落盘成功 → 内存提交 → 同步通知 → 连接器同步全量 reconcile（撤销旧 source + 提供新 source）→ 官方 `sources.changed` 自动 `pump`；无需重启 DSH、不改 `im_connector.json`。
+- **回退语义**：运行期停用/卸载本插件（服务被 Cordis 撤销）→ 连接器立即回落 `legacy`，官方 `access.chats` 重新作为准入；冷启动时策略包不在安装树 → 连接器回落 `legacy`；冷启动时策略包已装但插件行被禁用/加载失败 → 连接器保持 `pending`（fail-closed，无任何 ecpan source，不放行旧白名单）。
+- **被拒零副作用**：拒绝发生在连接器的官方 source 派生/admission 层；本包处理器是 HMR/漏配 source 时的第二道防线。被拒消息不进入 `im_messages`、不进入 `im/message`、不创建/触发会话、不产生任何自动回复或拒绝文案。
+- `src/handler.mjs` 的 `rawDispatchOf` 同时识别官方旧 source id（`im-connector:<botId>`）与新的 per-chat policy id（`im-connector:<botId>|policy|<chatId>`）；`output` 省略 → `ecpan-final-text`，显式 `'none'` → `'none'`。
 
 非法输入抛带 `code` 的 `TypeError`：`ecpan-policy-invalid`（用户 ID 只允许 `[A-Za-z0-9_-]{1,128}`、布尔字段强校验、`mode` 只能是两个值之一、未知字段直接拒绝）、`ecpan-policy-unavailable`（落盘失败）、`ecpan-policy-closed`。Remote 边界仅在 Gateway 调用时把它们转换为同 code 的 `RemoteError`，避免普通异常经过 Connection 后被折叠为 `gateway/internal`；Host 本地调用仍保留原 `TypeError` 语义。
 
@@ -146,10 +172,11 @@ Remote 面板依赖：`@deepseek-ai/dsh-typert-protocol`（可选 peer）存在�
 
 `src/client/` 把面板注册进**左侧「云空间」页**保留的子槽位 `ecpan-cloud.policy`（由 `@tigaly/dsh-ecpan-cloud` 声明并渲染），**不在插件详情页**。页面只有「搜索关键字」输入框，**没有会话键或用户 id 输入框**：
 
+0. **顶部闸门状态**：文案下方显示 `gateLabel` 对应的状态行——`state.status.connectorGate === 'supported'` 且 `state.status.admission === true` 时显示 `data-testid="gate-active"`（「接入闸门：由本名单控制…」），否则显示 `data-testid="gate-inactive"` 警告（连接器版本不匹配或策略 Remote 未就绪）；两种状态都显示 `data-testid="gate-official-note"`（官方 Bots 页聊天白名单不再参与准入，仅作卸载回退）。`connectorGate` 由 `ctx.get('imConnector')` 是否带 `installEcpanPolicyGate` 实时探测（`supported`/`unsupported`/`absent`），connector 后装载时刷新面板即可更新。
 1. **人白名单（私聊）**：按人名或手机号搜索；选中结果显示为「姓名（掩码手机号）」chip，可切换「仅对话 / 命令」或移除。旧私聊记录的全部 `users[]` 都展开显示；同一人出现在多条记录时标注可读的「所在私聊」，多人记录中删除一人只更新该项，绝不连带删除其他用户。
-2. **群白名单**：按群名搜索；选中结果显示为群名 chip。点击群名进入该群的成员、免 @、steer 与仅私聊命令设置。
+2. **群白名单**：按群名搜索；选中结果显示为群名 chip。点击群名进入该群的成员、成员准入范围、免 @、steer 与仅私聊命令设置。群 `mode` 切到 `open`（群内所有成员都可触发，仍仅限本群）**必须行内二次确认**：不弹 `window.confirm`，先渲染 `data-testid="open-confirm"` 确认块（`open-confirm-yes` 才写入 `{mode:'open'}`，`open-confirm-no` 取消）；切回 `allowlist` 无需确认。切换所选群、刷新或保存成功会清空待确认状态。
 3. **群内人白名单**：同样按人名/手机号搜索，但只写当前群的 `users[]`。同一个人要在多个群生效，须进入各群分别添加；其私聊权限也独立。
-4. 所有添加、移除、权限与开关修改都立即写回并重新读取。名称缺失时明确标注「未识别用户 / 未识别群」，不伪装成已解析名称。机器人离线时已保存 chips 仍可查看和移除，但不开放目录搜索。
+4. 所有添加、移除、权限与开关修改都立即写回并重新读取。空名单会显示明确的默认拒绝警告（无人/无群时所有消息都会被拒绝）；仅内存后端会提示重启后名单为空、所有人被拒。名称缺失时明确标注「未识别用户 / 未识别群」，不伪装成已解析名称。机器人离线时已保存 chips 仍可查看和移除，但不开放目录搜索。
 
 ### 搜索 → 选择 → 底层存储映射
 
@@ -166,13 +193,15 @@ Remote 端点为 `ecpanPolicy/get|list|set|removeChat|status|directoryBots|searc
 
 ## 已验证 / 未验证
 
-**已验证**（`npm run check` 全绿，73 条用例）：
+**已验证**（`npm run check` 全绿，147 条用例）：
 
-- 三项判定的全部分支（含「免 @ + steer 门槛」组合）、去重、组合变化重置、异常回退；
-- 策略校验/store/service 往返、内存退化、write-through、单行损坏隔离；
+- 入站准入矩阵（无记录/空名单/直聊 `users=[]`/群 allowlist 未命中/带 `u` 前缀 ID/群 `open` 仅对明确群聊/`freeResponse` 跟随 `admitted`）、门禁位于所有分支之前（被拒不 next/不回复/不建会话/不投递）、已准入者的命令/免 @/steer 全部分支（含九种组合表）、去重、组合变化重置、异常回退；
+- 策略校验/store/service 往返、内存退化、write-through、单行损坏隔离；写路径串行化、先落盘后内存、`put`/`delete` 失败零变更与 `ecpan-policy-unavailable`、`revision`/`onChange` 通知与幂等退订、`hydrate` 变更通知、`admissionSnapshot` 形状与关闭/异常 fail-closed、`status()` 的 `connectorGate` 三态；
+- 旧「普通消息 next()」期望已全部更新为 `ignored`（`ecpan-policy-denied`/`ecpan-policy-unavailable`）；`rawDispatchOf` 对旧官方 source id 与 `|policy|` id 均命中且 `output` 省略/`none` 语义正确；
 - 真实 Cordis 下的装载、**「本行在 `im-session-commands` 之后装载 ⇒ 无权限命令被拒且官方命令插件不执行」及其反例**、卸载清理、`ctx.ecpanPolicy` provide、官方 `remoteMethods()` 能读到本包手写的原型标记；
-- 最小但真实的双 Context Typert 环境：正式 `TypertRegistry + TypertGatewayService + ClientRemote`，经 Gateway 注册的真实 `/api` RPC interceptor 跑通八个端点；策略存储读写、目录搜索/名称解析、非法输入及目录失败的业务码跨线保留均有实跑断言；
-- 面板渲染与交互（react-test-renderer）：人名/手机号与群名搜索、可读 chips、去重、↑↓/Enter/Escape、名称缺失标注、私聊/群/群内成员映射、同一人跨群分别授权、删除和开关立即写回；旧私聊多用户全部可见、权限独立，跨记录同 uid 与空旧记录的安全删除均有回归；以及真实 ClientRemote 接入后的 Host 写回和 `ok:false` 错误分支。
+- 插件测试断言 `ctx.ecpanPolicy.admission === true`、`admissionContractVersion === 1`、`admissionSnapshot()` 形状、`onChange` 注册/退订/set 回调、`remoteMethods` 仍 8 条、`connectorGate` 探测；未配置发送者 `/new` 静默拒绝且 slash 不执行；
+- 最小但真实的双 Context Typert 环境：正式 `TypertRegistry + TypertGatewayService + ClientRemote`，经 Gateway 注册的真实 `/api` RPC interceptor 跑通八个端点；策略存储读写、目录搜索/名称解析、非法输入及目录失败的业务码跨线保留均有实跑断言；`status()` 新字段经 Remote 原样返回，`admissionSnapshot`/`onChange` 不在 wire 端点列表；
+- 面板渲染与交互（react-test-renderer）：人名/手机号与群名搜索、可读 chips、去重、↑↓/Enter/Escape、名称缺失标注、私聊/群/群内成员映射、同一人跨群分别授权、删除和开关立即写回；旧私聊多用户全部可见、权限独立，跨记录同 uid 与空旧记录的安全删除均有回归；`gate-active`/`gate-inactive`/`gate-official-note` 渲染、群 `mode` 切 `open` 的行内二次确认（取消/确认/切群/刷新清空）、新文案断言；以及真实 ClientRemote 接入后的 Host 写回和 `ok:false` 错误分支。
 - 构建后的 `lib/client.js` 在 VM 中实际执行工厂并导出完整中英文典与八个端点；esbuild 的 `\uXXXX` 转义不会丢失中文。
 
 **未验证**（真机项，需主 agent 执行）：
@@ -185,13 +214,13 @@ Remote 端点为 `ecpanPolicy/get|list|set|removeChat|status|directoryBots|searc
 ## 目录
 
 ```
-src/index.mjs        插件入口：注入 im、装载存储、注册前置监听、provide 服务
-src/policy.mjs       纯校验与求值（无 I/O、无 Cordis）
-src/store.mjs        ecpan_policy 域 + 内存退化
-src/handler.mjs      im/message 前置判定与免 @ / steer 投递
-src/service.mjs      ctx.ecpanPolicy 的策略读写与目录方法
+src/index.mjs        插件入口：注入 im、装载存储、注册前置监听、provide 服务（含 connectorGate 探测）
+src/policy.mjs       纯校验与求值（含 admitted 准入，无 I/O、无 Cordis）
+src/store.mjs        ecpan_policy 域 + 内存退化 + 串行写链 + 变更通知
+src/handler.mjs      im/message 准入第二道防线与命令 / 免 @ / steer 判定
+src/service.mjs      ctx.ecpanPolicy 的策略读写、目录方法与准入契约（admissionSnapshot/onChange）
 src/directory.mjs    共享客户端的人/群搜索、名称解析与内部 chatKey 映射
 src/remote.mjs       Typert Remote 绑定（可选，运行时动态 import）
 src/client/          面板、字典、手写 Remote 产物
-test/                node --test，73 条
+test/                node --test，147 条
 ```

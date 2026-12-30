@@ -424,6 +424,8 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
   const [names, setNames] = useState({});
   const [selectedSatori, setSelectedSatori] = useState('');
   const [activeGroup, setActiveGroup] = useState('');
+  // 群 mode 切到 open 的行内二次确认：记录待确认的 chatKey；空串表示无待确认。
+  const [pendingOpen, setPendingOpen] = useState('');
   const [revision, setRevision] = useState(0);
   const mounted = useRef(true);
 
@@ -444,6 +446,7 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
         status: status ?? null,
         bots: Array.isArray(bots) ? bots : [],
       });
+      setPendingOpen('');
       setRevision((current) => current + 1);
     } catch (error) {
       if (!mounted.current) return;
@@ -551,7 +554,10 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
   const activeGroupKey = active?.record.chatKey ?? '';
   const groupKeys = groups.map((view) => view.record.chatKey).join('\u0000');
   useEffect(() => {
-    if (activeGroupKey !== activeGroup) setActiveGroup(activeGroupKey);
+    if (activeGroupKey !== activeGroup) {
+      setActiveGroup(activeGroupKey);
+      setPendingOpen('');
+    }
   }, [activeGroupKey, activeGroup, groupKeys]);
 
   const findRecord = (chatKey) => state.records.find((record) => record.chatKey === chatKey);
@@ -600,6 +606,13 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
     h('div', { className: 'ecpan-policy__intro' },
       h('h4', { className: 'ecpan-policy__title' }, t('title')),
       h('p', { className: 'ecpan-policy__copy' }, t('description'))),
+    state.status?.connectorGate === 'supported' && state.status?.admission === true
+      ? h('p', { 'data-testid': 'gate-active', 'aria-label': t('gateLabel') }, t('gateActive'))
+      : h('p', {
+        className: 'ecpan-policy__note', 'data-tone': 'warning',
+        'data-testid': 'gate-inactive', 'aria-label': t('gateLabel'),
+      }, t('gateInactive')),
+    h('p', { 'data-testid': 'gate-official-note' }, t('gateOfficialNote')),
     state.phase === 'unavailable'
       ? h('div', { className: 'ecpan-policy__message ecpan-policy__message--error', role: 'alert', 'data-testid': 'remote-missing' },
         h('span', { className: 'ecpan-policy__message-title' }, t('remoteMissingTitle')),
@@ -636,7 +649,13 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
           h('select', {
             id: 'ecpan-policy-bot', className: 'ecpan-policy__select', value: bot.satoriId, disabled,
             'data-testid': 'policy-bot',
-            onChange: (event) => { setSelectedSatori(event.target.value); setActiveGroup(''); setNotice(null); setFailure(null); },
+            onChange: (event) => {
+              setSelectedSatori(event.target.value);
+              setActiveGroup('');
+              setPendingOpen('');
+              setNotice(null);
+              setFailure(null);
+            },
           }, state.bots.map((entry) => h('option', { key: entry.satoriId, value: entry.satoriId }, entry.label))),
           h('p', { className: 'ecpan-policy__hint' },
             t(bot.ready ? 'botReady' : bot.connected ? 'botNotReady' : 'botOffline'))),
@@ -670,7 +689,10 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
             activeId: active?.id,
             onSelect: (id) => {
               const record = groups.find((entry) => entry.id === id)?.record;
-              if (record) setActiveGroup(record.chatKey);
+              if (record) {
+                setActiveGroup(record.chatKey);
+                setPendingOpen('');
+              }
             },
             onRemove: (entry) => {
               const record = groups.find((candidate) => candidate.id === entry.id)?.record;
@@ -687,10 +709,39 @@ export function EcpanPolicyPanel({ t: suppliedT, locale, remote, mounted: remote
           h('select', {
             id: 'ecpan-policy-mode', className: 'ecpan-policy__select', value: active.record.mode, disabled,
             'data-testid': 'group-mode',
-            onChange: (event) => { void updateGroup(active.record.chatKey, { mode: event.target.value }); },
+            onChange: (event) => {
+              const next = event.target.value;
+              if (next === 'open' && active.record.mode !== 'open') {
+                setPendingOpen(active.record.chatKey);
+                return;
+              }
+              setPendingOpen('');
+              void updateGroup(active.record.chatKey, { mode: next });
+            },
           },
           h('option', { value: 'allowlist' }, t('modeAllowlist')),
           h('option', { value: 'open' }, t('modeOpen')))),
+        pendingOpen === active.record.chatKey
+          ? h('div', {
+            className: 'ecpan-policy__message', role: 'alertdialog', 'data-testid': 'open-confirm',
+          },
+          h('p', { className: 'ecpan-policy__hint' }, t('openConfirmText')),
+          h('div', { className: 'ecpan-policy__actions' },
+            h('button', {
+              type: 'button', className: 'ecpan-policy__button ecpan-policy__button--primary', disabled,
+              'data-testid': 'open-confirm-yes',
+              onClick: () => {
+                const chatKey = pendingOpen;
+                setPendingOpen('');
+                if (chatKey) void updateGroup(chatKey, { mode: 'open' });
+              },
+            }, t('openConfirmYes')),
+            h('button', {
+              type: 'button', className: 'ecpan-policy__button', disabled,
+              'data-testid': 'open-confirm-no',
+              onClick: () => setPendingOpen(''),
+            }, t('openConfirmNo'))))
+          : null,
         h('div', { className: 'ecpan-policy__field' },
           h('h6', { className: 'ecpan-policy__heading' }, t('groupMembers')),
           h('p', { className: 'ecpan-policy__hint' }, t('groupMembersHint')),

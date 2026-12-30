@@ -1,6 +1,6 @@
 import { createEcpanPolicyHandler } from './handler.mjs';
 import { providePolicyRemote } from './remote.mjs';
-import { createPolicyService } from './service.mjs';
+import { createPolicyService, ECPAN_ADMISSION_CONTRACT_VERSION } from './service.mjs';
 import { createPolicyStore, ECPAN_POLICY_DOMAIN } from './store.mjs';
 
 export const name = 'ecpan-policy';
@@ -69,6 +69,16 @@ export async function apply(ctx) {
   const service = createPolicyService({
     store,
     logger,
+    // connector 是否支持策略闸门：只探测能力，不依赖 connector 包。
+    connectorGate: () => {
+      try {
+        const connector = ctx.get('imConnector');
+        if (!connector) return 'absent';
+        return typeof connector.installEcpanPolicyGate === 'function' ? 'supported' : 'unsupported';
+      } catch {
+        return 'absent';
+      }
+    },
     // 每次读取都取当前共享客户端：连接器晚装载或重连时无需另开连接。
     ecpanClient: () => {
       try { return ctx.get('ecpanClient'); } catch { return undefined; }
@@ -85,7 +95,7 @@ export async function apply(ctx) {
 }
 
 export { createEcpanPolicyHandler, POLICY_TEXTS } from './handler.mjs';
-export { createPolicyService } from './service.mjs';
+export { createPolicyService, ECPAN_ADMISSION_CONTRACT_VERSION } from './service.mjs';
 export {
   createDefaultPolicyRecord,
   mergePolicyRecord,

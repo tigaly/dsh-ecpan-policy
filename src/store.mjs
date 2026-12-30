@@ -14,9 +14,13 @@ import {
 /**
  * 云空间策略存储（`ecpan_policy` 域）。
  *
- * 语义全部在内存里做，域只是write-through 的落地：内存 Map 是唯一读取源，
+ * 语义全部在内存里做，域只是 write-through 的落地：内存 Map 是唯一读取源，
  * 所以即使介质里某一行坏掉，也只影响那一行（该会话按 `policy-unavailable`
  * 拒绝），不会让整个插件或整条 IM 栈失载。
+ *
+ * 写路径契约（0.2.0）：校验 → 落盘成功 → 更新内存 → 同步通知。任何一步失败都
+ * 保持旧状态（零变更、不通知），旧规则继续生效。set/remove/hydrate/close 全部
+ * 排入同一个串行链，避免并发写丢更新或乱序通知。
  *
  * 键必须是 `[a-zA-Z0-9_-]+`（per-record 后端把键当路径段），因此用 sha256，
  * 原始 `chatKey` 留在记录里；这与连接器 `memo-store.mjs` 的约束同源。
@@ -122,9 +126,21 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
   const records = new Map();
   /** 介质里读不出来 / 校验不过的会话：按 `policy-unavailable` 拒绝，绝不猜。 */
   const damaged = new Map();
+  /** 变更监听者集合（同步通知；退订幂等）。 */
+  const listeners = new Set();
   let domain = null;
   let domainTable = null;
   let closed = false;
+  /** 单调递增的提交修订号：成功 set、removed:true 的 remove、改变记录集的 hydrate 各 +1。 */
+  let revision = 0;
+  /** set/remove/hydrate/close 的串行链；永远 resolve（错误只交给调用方持有的 run）。 */
+  let chain = Promise.resolve();
+
+  function enqueue(op) {
+    const run = chain.then(op, op);
+    chain = run.then(() => {}, () => {});
+    return run;
+  }
 
   function assertOpen() {
     if (closed) throw policyError('ecpan-policy-closed', '云空间策略存储已关闭。');
@@ -134,7 +150,27 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
     return domain === null ? 'memory' : 'storage';
   }
 
-  async function loadRow(row) {
+  function notify(reason) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(reason);
+      } catch (error) {
+        logger?.warn?.('[ecpan-policy] 策略变更通知失败', error);
+      }
+    }
+  }
+
+  function snapshotJson() {
+    try {
+      return JSON.stringify([...records.entries()]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([chatKey, record]) => publicPolicyRecord(chatKey, record)));
+    } catch {
+      return '';
+    }
+  }
+
+  function loadRow(row) {
     const chatKey = normalizeChatKey(row.chatKey);
     const record = recordOfRow(row);
     records.set(chatKey, record);
@@ -145,10 +181,12 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
    * 把介质里的记录读进内存，并把之后的写入改为 write-through。
    *
    * 单行损坏只影响该行：记入 `damaged` 并告警，其它会话照常。
+   * 记录集变化时 revision+1 并同步通知 `'hydrate'`；无变化不通知、不增 revision。
    * @param {object} opened - 已打开的 `ecpan_policy` 域句柄。
    */
-  async function hydrate(opened) {
+  async function hydrateOpened(opened) {
     const table = opened.table('policy');
+    const before = snapshotJson();
     records.clear();
     damaged.clear();
     let rows = [];
@@ -160,7 +198,7 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
     }
     for (const row of rows) {
       try {
-        await loadRow(row);
+        loadRow(row);
       } catch (error) {
         const chatKey = isPlainObject(row) && typeof row.chatKey === 'string' ? row.chatKey : '<unknown>';
         damaged.set(chatKey, error);
@@ -169,40 +207,30 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
     }
     domain = opened;
     domainTable = table;
-  }
-
-  /** 记录一次纯内存写入的结果，供测试与 `status()` 观察。 */
-  async function persist(chatKey, record) {
-    records.set(chatKey, record);
-    damaged.delete(chatKey);
-    if (domainTable === null) return;
-    const row = {
-      version: ECPAN_POLICY_RECORD_VERSION,
-      ...publicPolicyRecord(chatKey, record),
-      updatedAt: now().toISOString(),
-    };
-    try {
-      await domainTable.put(ecpanPolicyKey(chatKey), row);
-    } catch (error) {
-      // 内存已经更新；把失败显式抛给调用方，让它知道"面板显示成功≠已落盘"。
-      throw storageUnavailable(error);
+    if (snapshotJson() !== before) {
+      revision += 1;
+      notify('hydrate');
     }
   }
 
   return {
     get backend() { return backend(); },
     get available() { return !closed; },
+    get revision() { return revision; },
 
     /** 打开域并载入。null/不可用句柄按"仍在内存模式"处理，不抛错。 */
-    async hydrate(opened) {
-      if (opened === null || opened === undefined) return 'memory';
-      try {
-        await hydrate(opened);
-        return 'storage';
-      } catch (error) {
-        logger?.warn?.('[ecpan-policy] 策略域不可用，退化为内存存储', error);
-        return 'memory';
-      }
+    hydrate(opened) {
+      if (opened === null || opened === undefined) return Promise.resolve('memory');
+      return enqueue(async () => {
+        if (closed) return 'memory';
+        try {
+          await hydrateOpened(opened);
+          return 'storage';
+        } catch (error) {
+          logger?.warn?.('[ecpan-policy] 策略域不可用，退化为内存存储', error);
+          return 'memory';
+        }
+      });
     },
 
     /**
@@ -225,48 +253,96 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
 
     /**
      * 写入一条聊天（新增或补丁合并）。
+     *
+     * 校验在入队前完成（非法输入直接 reject，不占用串行链）；链内先落盘，
+     * 落盘成功后才更新内存、revision、damaged 并同步通知。落盘失败零变更。
      * @param {unknown} chatKey - 官方聊天键。
      * @param {unknown} patch - 部分字段。
      * @returns {Promise<object>} 写入后的公开记录。
      * @throws {TypeError} `ecpan-policy-invalid` / `ecpan-policy-unavailable`。
      */
-    async set(chatKey, patch) {
-      assertOpen();
-      const key = normalizeChatKey(chatKey);
-      const validated = validatePolicyPatch(patch);
-      const record = mergePolicyRecord(records.get(key) ?? null, validated);
-      await persist(key, record);
-      return publicPolicyRecord(key, record);
+    set(chatKey, patch) {
+      let key;
+      let validated;
+      try {
+        assertOpen();
+        key = normalizeChatKey(chatKey);
+        validated = validatePolicyPatch(patch);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return enqueue(async () => {
+        assertOpen();
+        const record = mergePolicyRecord(records.get(key) ?? null, validated);
+        if (domainTable !== null) {
+          const row = {
+            version: ECPAN_POLICY_RECORD_VERSION,
+            ...publicPolicyRecord(key, record),
+            updatedAt: now().toISOString(),
+          };
+          try {
+            await domainTable.put(ecpanPolicyKey(key), row);
+          } catch (error) {
+            throw storageUnavailable(error);
+          }
+        }
+        records.set(key, record);
+        damaged.delete(key);
+        revision += 1;
+        notify('set');
+        return publicPolicyRecord(key, record);
+      });
     },
 
     /**
      * 删除一条聊天。
+     *
+     * 记录存在或处于 damaged 时先删盘；删盘失败保持内存/修订/通知零变更。
+     * 成功后清除记录与 damaged；只有记录本来存在（`removed: true`）才 revision+1
+     * 并通知 `'remove'`。
      * @param {unknown} chatKey - 官方聊天键。
      * @returns {Promise<{ chatKey: string, removed: boolean }>} 删除结果。
      */
-    async remove(chatKey) {
-      assertOpen();
-      const key = normalizeChatKey(chatKey);
-      const existed = records.delete(key);
-      damaged.delete(key);
-      if (domainTable !== null) {
-        try {
-          await domainTable.delete(ecpanPolicyKey(key));
-        } catch (error) {
-          throw storageUnavailable(error);
-        }
+    remove(chatKey) {
+      let key;
+      try {
+        assertOpen();
+        key = normalizeChatKey(chatKey);
+      } catch (error) {
+        return Promise.reject(error);
       }
-      return { chatKey: key, removed: existed };
+      return enqueue(async () => {
+        assertOpen();
+        const existed = records.has(key);
+        const wasDamaged = damaged.has(key);
+        if (!existed && !wasDamaged) return { chatKey: key, removed: false };
+        if (domainTable !== null) {
+          try {
+            await domainTable.delete(ecpanPolicyKey(key));
+          } catch (error) {
+            throw storageUnavailable(error);
+          }
+        }
+        records.delete(key);
+        damaged.delete(key);
+        if (existed) {
+          revision += 1;
+          notify('remove');
+        }
+        return { chatKey: key, removed: existed };
+      });
     },
 
     /**
      * 供消息处理使用的求值入口。
      *
      * 记录损坏或存储不可用时返回 `{ unavailable: true }`，由调用方按 fail-closed 处理。
+     * `direct` 只接受布尔值 `true`/`false`，其他值视为 `undefined`（未知聊天类型）。
      * @param {unknown} chatKey - 官方聊天键。
      * @param {unknown} senderId - 发送者平台 ID。
+     * @param {{ direct?: unknown }} [options] - 聊天类型。
      */
-    async resolve(chatKey, senderId) {
+    async resolve(chatKey, senderId, options = {}) {
       assertOpen();
       let key;
       try {
@@ -276,7 +352,9 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
       }
       if (damaged.has(key)) return { unavailable: true, reason: 'policy-unavailable' };
       const record = records.get(key) ?? null;
-      return resolvePolicy(record, { senderId });
+      const rawDirect = options?.direct;
+      const direct = rawDirect === true ? true : rawDirect === false ? false : undefined;
+      return resolvePolicy(record, { senderId, direct });
     },
 
     /** 面板/诊断投影；永不抛错，打不开存储也是一种状态。 */
@@ -290,23 +368,42 @@ export function createPolicyStore({ logger, now = () => new Date() } = {}) {
       };
     },
 
+    /** 登记变更监听器：不重放当前状态，返回幂等退订函数。 */
+    onChange(listener) {
+      if (typeof listener !== 'function') {
+        throw invalidPolicy('onChange 的监听器必须是函数。');
+      }
+      listeners.add(listener);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        listeners.delete(listener);
+      };
+    },
+
     /** 解绑域句柄（不改动已读入的记录）。 */
     detach() {
       domain = null;
       domainTable = null;
     },
 
-    async close() {
-      if (closed) return;
-      closed = true;
-      const opened = domain;
-      domain = null;
-      domainTable = null;
-      try {
-        await opened?.close?.();
-      } catch (error) {
-        logger?.warn?.('[ecpan-policy] 关闭策略域失败', error);
-      }
+    /** 排入串行链尾关闭：已成功的写入先完成，之后写入被 `ecpan-policy-closed` 拒绝。 */
+    close() {
+      if (closed) return Promise.resolve();
+      return enqueue(async () => {
+        if (closed) return;
+        closed = true;
+        const opened = domain;
+        domain = null;
+        domainTable = null;
+        listeners.clear();
+        try {
+          await opened?.close?.();
+        } catch (error) {
+          logger?.warn?.('[ecpan-policy] 关闭策略域失败', error);
+        }
+      });
     },
   };
 }

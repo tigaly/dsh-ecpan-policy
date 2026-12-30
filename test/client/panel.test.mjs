@@ -52,6 +52,8 @@ function fakeRemote({
   failSearch = false,
   resolveEmpty = false,
   userHits = [USER_HIT, SECOND_USER],
+  connectorGate = 'supported',
+  admission = true,
 } = {}) {
   const calls = [];
   const data = structuredClone(records);
@@ -66,7 +68,10 @@ function fakeRemote({
     async list() { calls.push(['list']); return ok(structuredClone(data)); },
     async status() {
       calls.push(['status']);
-      return ok({ version: 1, backend: 'storage', available: true, chats: data.length, damaged: [], contractVersion: 1 });
+      return ok({
+        version: 1, backend: 'storage', available: true, chats: data.length, damaged: [], contractVersion: 1,
+        admission, admissionContractVersion: 1, connectorGate,
+      });
     },
     async directoryBots() { calls.push(['directoryBots']); return ok([BOT]); },
     async searchDirectory(botId, keyword, scope) {
@@ -489,4 +494,121 @@ test('字典覆盖两种语言，并对未知语言回落到中文', () => {
   assert.equal(translator('en-US')('title'), 'Cloud Space allowlists');
   assert.equal(translator('fr')('title'), '云空间人与群白名单');
   assert.equal(translator('zh')('statusLine', { chats: 2 }), '共 2 条底层会话记录。');
+});
+
+test('闸门状态：connectorGate=supported 且 admission=true 显示 gate-active，否则 gate-inactive；官方提示始终显示', async (t) => {
+  const active = fakeRemote({ connectorGate: 'supported', admission: true });
+  const tree = await render(t, React.createElement(EcpanPolicyPanel, { locale: 'zh', remote: active.remote }));
+  assert.equal(byTestId(tree, 'gate-active').length, 1);
+  assert.equal(byTestId(tree, 'gate-inactive').length, 0);
+  assert.equal(byTestId(tree, 'gate-official-note').length, 1);
+  const text = visibleText(tree);
+  assert.match(text, /接入闸门：由本名单控制。未加入的人\/群，消息不会被接收、不会创建会话、不会自动回复。/u);
+  assert.match(text, /官方 Bots 页的聊天白名单不再参与云空间机器人的准入/u);
+
+  for (const options of [
+    { connectorGate: 'unsupported', admission: true },
+    { connectorGate: 'absent', admission: true },
+    { connectorGate: 'supported', admission: false },
+  ]) {
+    const inactive = fakeRemote(options);
+    const other = await render(t, React.createElement(EcpanPolicyPanel, { locale: 'zh', remote: inactive.remote }));
+    assert.equal(byTestId(other, 'gate-inactive').length, 1);
+    assert.equal(byTestId(other, 'gate-active').length, 0);
+    assert.equal(byTestId(other, 'gate-official-note').length, 1);
+    assert.match(visibleText(other), /接入闸门未生效：连接器版本不匹配或策略 Remote 未就绪/u);
+  }
+});
+
+test('群 mode 切到 open 需行内二次确认：直接选 open 不写入；取消不写入；确认才写 {mode:"open"}', async (t) => {
+  const { remote, calls, data } = fakeRemote();
+  const tree = await render(t, React.createElement(EcpanPolicyPanel, { locale: 'zh', remote }));
+  assert.equal(byTestId(tree, 'open-confirm').length, 0);
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'group-mode')[0].props.onChange({ target: { value: 'open' } });
+  });
+  assert.equal(byTestId(tree, 'open-confirm').length, 1);
+  assert.equal(calls.some((call) => call[0] === 'set'), false, '仅选中 open 不得写入');
+  assert.equal(data.find((record) => record.chatKey === CHAT).mode, 'allowlist');
+
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'open-confirm-no')[0].props.onClick();
+  });
+  assert.equal(byTestId(tree, 'open-confirm').length, 0);
+  assert.equal(calls.some((call) => call[0] === 'set'), false, '取消不得写入');
+
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'group-mode')[0].props.onChange({ target: { value: 'open' } });
+  });
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'open-confirm-yes')[0].props.onClick();
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  assert.deepEqual(calls.filter((call) => call[0] === 'set').at(-1), ['set', CHAT, { mode: 'open' }]);
+  assert.equal(data.find((record) => record.chatKey === CHAT).mode, 'open');
+  assert.equal(byTestId(tree, 'open-confirm').length, 0);
+
+  // 切回 allowlist 无需确认，直接写入。
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'group-mode')[0].props.onChange({ target: { value: 'allowlist' } });
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  assert.equal(byTestId(tree, 'open-confirm').length, 0);
+  assert.deepEqual(calls.filter((call) => call[0] === 'set').at(-1), ['set', CHAT, { mode: 'allowlist' }]);
+  assert.equal(data.find((record) => record.chatKey === CHAT).mode, 'allowlist');
+});
+
+test('切换所选群/刷新会清空待确认的 open 状态', async (t) => {
+  const second = { ...GROUP_RECORD, chatKey: 'ecpan:app|g2002', users: [] };
+  const { remote, calls } = fakeRemote({ records: [GROUP_RECORD, second] });
+  const tree = await render(t, React.createElement(EcpanPolicyPanel, { locale: 'zh', remote }));
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'group-mode')[0].props.onChange({ target: { value: 'open' } });
+  });
+  assert.equal(byTestId(tree, 'open-confirm').length, 1);
+  const groupChip = byTestId(tree, 'group-chip-2002')[0];
+  const select = groupChip.findAll((node) => node.props?.['aria-label'] === '配置群 项目二群')[0];
+  await TestRenderer.act(async () => { select.props.onClick(); });
+  assert.equal(byTestId(tree, 'open-confirm').length, 0);
+  const firstChip = byTestId(tree, 'group-chip-456')[0];
+  const selectFirst = firstChip.findAll((node) => node.props?.['aria-label'] === '配置群 项目一群')[0];
+  await TestRenderer.act(async () => { selectFirst.props.onClick(); });
+  assert.equal(byTestId(tree, 'open-confirm').length, 0, '切回原群不再保留待确认状态');
+
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'group-mode')[0].props.onChange({ target: { value: 'open' } });
+  });
+  assert.equal(byTestId(tree, 'open-confirm').length, 1);
+  await TestRenderer.act(async () => {
+    byTestId(tree, 'refresh-policy')[0].props.onClick();
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  assert.equal(byTestId(tree, 'open-confirm').length, 0);
+  assert.equal(calls.some((call) => call[0] === 'set'), false);
+});
+
+test('准入语义文案：中文字典、标题/占位符保持、空名单与成员范围措辞已更新', async (t) => {
+  for (const key of [
+    'gateLabel', 'gateActive', 'gateInactive', 'gateOfficialNote',
+    'openConfirmText', 'openConfirmYes', 'openConfirmNo',
+  ]) {
+    assert.equal(typeof zh[key], 'string', `zh 缺少 ${key}`);
+    assert.equal(typeof en[key], 'string', `en 缺少 ${key}`);
+  }
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  assert.equal(zh.title, '云空间人与群白名单');
+  assert.equal(en.title, 'Cloud Space allowlists');
+  assert.equal(zh.personSearchPlaceholder, '输入人名或手机号搜索');
+  assert.equal(zh.groupSearchPlaceholder, '输入群名搜索');
+  assert.equal(zh.peopleHint.includes('不会连带删除其他人'), true);
+  assert.equal(zh.description, '名单决定谁可以触发机器人。未加入的人或群，消息不会被接收、不会创建会话、不会自动回复；名单为空时全部拒绝。添加、移除和权限切换立即生效。');
+  assert.equal(zh.peopleEmpty, '尚未添加人。当前所有私聊消息都会被拒绝，机器人不会回复。');
+  assert.equal(zh.groupsEmpty, '尚未添加群。当前所有群消息都会被拒绝，机器人不会回复。');
+  assert.equal(zh.storageMemory, '仅内存保存。存储域不可用，重启后名单为空，所有人都会被拒绝，需要重新添加。');
+  assert.equal(zh.mode, '成员准入范围');
+  assert.equal(zh.modeAllowlist, '仅名单内成员可触发（未列出的人消息不会被接收）');
+  assert.equal(zh.modeOpen, '群内所有成员都可触发（仍仅限本群）');
+  assert.equal(zh.groupMembersEmpty, '未加入成员：本群当前不会触发机器人。');
+  assert.match(zh.groupMembersHint, /名单内成员才可触发；命令权限仅在已准入成员内生效/u);
+  assert.equal(zh.freeResponseHint, '仅在已准入成员内生效：关闭时不会触发免 @；开启后按上方成员准入范围，仅名单成员或群内全部成员触发。');
 });

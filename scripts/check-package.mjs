@@ -77,6 +77,11 @@ assert.equal(typeof exported.directoryChatKey, 'function');
 assert.deepEqual(exported.ECPAN_POLICY_REMOTE_METHODS, [
   'get', 'list', 'remove', 'set', 'status', 'directoryBots', 'searchDirectory', 'resolveDirectory',
 ]);
+// 0.2.0 准入契约：跨包握手常量必须从 Host 入口导出，服务必须带 admissionSnapshot/onChange
+// （但这两个成员不进 Remote wire 方法表，见上面的 8 条断言）。
+assert.equal(exported.ECPAN_ADMISSION_CONTRACT_VERSION, 1);
+assert.ok(bundle.includes('admissionSnapshot'), 'Host bundle must expose admissionSnapshot');
+assert.ok(bundle.includes('onChange'), 'Host bundle must expose onChange');
 
 const client = await readFile(resolve(root, 'lib/client.js'), 'utf8');
 assert.ok(client.includes('window.__ModuleLoader__.load'));

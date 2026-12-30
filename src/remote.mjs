@@ -57,6 +57,11 @@ export async function providePolicyRemote(ctx, service) {
   ]);
 
   class EcpanPolicyController extends TypertRemoteService {
+    // Host 本地调用（connector 通过 ctx.get('ecpanPolicy') / ctx.ecpanPolicy）用的
+    // 准入契约成员：与裸 service 完全一致，但不加入 wire marker（仍 8 个端点）。
+    admission = true;
+    admissionContractVersion = 1;
+
     constructor(host, facade) {
       super(host, 'ecpanPolicy');
       this.facade = facade;
@@ -128,6 +133,18 @@ export async function providePolicyRemote(ctx, service) {
 
     resolveDirectory(botId, scope, ids) {
       return this.invoke(() => this.facade.resolveDirectory(botId, scope, ids));
+    }
+
+    /** 同步准入快照：委托 facade；不进 wire。 */
+    admissionSnapshot() {
+      this.assertFacade();
+      return this.facade.admissionSnapshot();
+    }
+
+    /** 订阅策略变更：委托 facade；不进 wire。 */
+    onChange(listener) {
+      this.assertFacade();
+      return this.facade.onChange(listener);
     }
   }
 
